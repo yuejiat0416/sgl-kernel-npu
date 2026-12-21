@@ -1,0 +1,86 @@
+name: Isolated dynamic cache transfer
+on:
+  push:
+    branches: [ci/yuejiat-cache-transfer-smoke]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'yuejiat0416/sgl-kernel-npu'
+    runs-on: ubuntu-latest
+    container: python:3.12-bookworm
+    timeout-minutes: 10
+    cache-mode: write
+    outputs:
+      keys: ${{ steps.plan.outputs.keys }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        shell: python
+        run: |
+          import hashlib, json, os, sys, zipfile
+          sys.path.insert(0, ".github/scripts")
+          import third_party_cache_workflow as cache
+          (cache.TRANSFER / "bundles").mkdir(parents=True)
+          keys = []
+          for i in range(5):
+              data = f"smoke:{os.environ['GITHUB_RUN_ID']}:{os.environ['GITHUB_RUN_ATTEMPT']}:{i}".encode()
+              key = hashlib.sha256(data).hexdigest()
+              with zipfile.ZipFile(cache.bundle_path(key), "x") as bundle:
+                  bundle.writestr("probe", data)
+              keys.append(key)
+          cache.bundle_action(keys, publish=True)
+          cache.output("keys", json.dumps(keys))
+      - uses: ./.third-party-ci/publish-bundles
+
+  restore:
+    needs: publish
+    runs-on: ubuntu-latest
+    container: python:3.12-bookworm
+    timeout-minutes: 10
+    cache-mode: read
+    env:
+      KEYS: ${{ needs.publish.outputs.keys }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Create the outer action before its child exists
+        shell: bash
+        run: |
+          mkdir -p .third-party-ci/bundles
+          cat > .third-party-ci/action.yml <<'EOF'
+          name: Restore five probes
+          description: Generate and invoke the nested local action in separate steps.
+          runs:
+            using: composite
+            steps:
+              - id: plan
+                shell: python
+                run: |
+                  import json, os, sys
+                  sys.path.insert(0, ".github/scripts")
+                  import third_party_cache_workflow as cache
+                  cache.bundle_action(json.loads(os.environ["KEYS"]), publish=False)
+              - if: steps.plan.outputs.transfer == 'true'
+                uses: ./.third-party-ci/restore-bundles
+          EOF
+      - uses: ./.third-party-ci
+      - name: Require five matching payloads
+        shell: python
+        run: |
+          import hashlib, json, os, sys, zipfile
+          sys.path.insert(0, ".github/scripts")
+          import third_party_cache_workflow as cache
+          keys = json.loads(os.environ["KEYS"])
+          if len(keys) != 5 or len(set(keys)) != 5:
+              raise ValueError("Expected five distinct keys")
+          for key in keys:
+              with zipfile.ZipFile(cache.bundle_path(key)) as bundle:
+                  if hashlib.sha256(bundle.read("probe")).hexdigest() != key:
+                      raise ValueError(f"Wrong payload for {key}")
+          print("Verified 5/5 independent cache entries")
